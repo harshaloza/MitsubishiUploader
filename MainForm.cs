@@ -7,13 +7,15 @@ internal sealed class MainForm : Form
     private const string ConnectHeadline = "Cannot connect to CNC";
 
     private readonly UploaderView view = new();
-    private readonly UploadEngine engine = new(() => AppSettings.Load(AppSettings.DefaultPath).ToFtpSettings());
+    private readonly UploadEngine engine = new(machine => AppSettings.Load(AppSettings.DefaultPath).ToFtpSettings(machine));
     private readonly System.Windows.Forms.Timer refreshTimer = new() { Interval = 500 };
     private readonly System.Windows.Forms.Timer closeTimer = new() { Interval = 1500 };
     private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<double> samples = new();
     private readonly Stopwatch clock = Stopwatch.StartNew();
-    private readonly string[] startupPaths;
+    private readonly SendRequest startupRequest;
+    private readonly ContextMenuStrip machinePicker = new() { ShowImageMargin = false };
+    private readonly List<string> pickerPaths = new();
 
     private BatchResult? lastResult;
     private string? message;               // e.g. "No files were found."
@@ -24,10 +26,11 @@ internal sealed class MainForm : Form
     private double smoothedSpeed;
     private DateTime settingsStamp = DateTime.MinValue;
     private string targetText = string.Empty;   // "Sending to: ..." or the settings error
+    private AppSettings? currentSettings;       // null if the settings file has a problem
 
-    public MainForm(string[] startupPaths)
+    public MainForm(SendRequest startupRequest)
     {
-        this.startupPaths = startupPaths;
+        this.startupRequest = startupRequest;
 
         Text = "MITSUBISHI UPLOADER";
         Icon = Environment.ProcessPath is string processPath
@@ -59,6 +62,12 @@ internal sealed class MainForm : Form
         };
         refreshTimer.Tick += (_, _) => RefreshView();
         closeTimer.Tick += (_, _) => { closeTimer.Stop(); Close(); };
+        machinePicker.Closed += (_, e) =>
+        {
+            // Closed without choosing: forget the files.
+            if (e.CloseReason != ToolStripDropDownCloseReason.ItemClicked)
+                pickerPaths.Clear();
+        };
         FormClosing += OnFormClosing;
         Shown += OnShown;
 
@@ -89,6 +98,7 @@ internal sealed class MainForm : Form
         {
             refreshTimer.Dispose();
             closeTimer.Dispose();
+            machinePicker.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -96,19 +106,19 @@ internal sealed class MainForm : Form
     private void OnShown(object? sender, EventArgs e)
     {
         refreshTimer.Start();
-        if (startupPaths.Length > 0)
-            AcceptPaths(startupPaths, bringToFront: false);
+        if (startupRequest.Paths.Count > 0)
+            AcceptRequest(startupRequest, bringToFront: false);
         ready.TrySetResult();
     }
 
     /// <summary>Called from the pipe server when the uploader is launched again.</summary>
-    public async Task<bool> AcceptFromOtherInstanceAsync(IReadOnlyList<string> paths)
+    public async Task<bool> AcceptFromOtherInstanceAsync(SendRequest request)
     {
         try
         {
             await ready.Task.WaitAsync(TimeSpan.FromSeconds(10));
             var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            BeginInvoke(() => answer.TrySetResult(AcceptPaths(paths, bringToFront: true)));
+            BeginInvoke(() => answer.TrySetResult(AcceptRequest(request, bringToFront: true)));
             return await answer.Task.WaitAsync(TimeSpan.FromSeconds(10));
         }
         catch
@@ -117,7 +127,7 @@ internal sealed class MainForm : Form
         }
     }
 
-    private bool AcceptPaths(IReadOnlyList<string> paths, bool bringToFront)
+    private bool AcceptRequest(SendRequest request, bool bringToFront)
     {
         if (userClosing || IsDisposed)
             return false;
@@ -129,13 +139,61 @@ internal sealed class MainForm : Form
             Activate();
         }
 
-        if (paths.Count == 0)
+        if (request.Paths.Count == 0)
             return true;
 
+        // No machine chosen (files dragged onto the window) and several machines: ask which.
+        CurrentTarget();
+        if (request.Machines.Count == 0 && currentSettings is { AllMachines.Count: > 1 } settings)
+        {
+            AskForMachine(request.Paths, settings);
+            return true;
+        }
+
+        var machines = request.Machines.Contains(SendRequest.AllMachines) && currentSettings is not null
+            ? currentSettings.AllMachines.Select(m => m.DisplayName).ToArray()
+            : request.Machines.Where(m => m != SendRequest.AllMachines).ToArray();
+        Enqueue(request.Paths, machines);
+        return true;
+    }
+
+    /// <summary>Shows the list of machines at the mouse pointer; the files are sent to the one clicked.</summary>
+    private void AskForMachine(IReadOnlyList<string> paths, AppSettings settings)
+    {
+        pickerPaths.AddRange(paths);
+        if (machinePicker.Visible)
+            return; // already asking: these files join the same choice
+
+        machinePicker.Items.Clear();
+        machinePicker.Items.Add(new ToolStripLabel("Send to:") { ForeColor = SystemColors.GrayText });
+        foreach (var machine in settings.AllMachines)
+        {
+            var name = machine.DisplayName;
+            machinePicker.Items.Add($"{name}   ({machine.TargetDescription})", null, (_, _) => SendPicked(new[] { name }));
+        }
+        machinePicker.Items.Add(new ToolStripSeparator());
+        var all = settings.AllMachines.Select(m => m.DisplayName).ToArray();
+        machinePicker.Items.Add("All machines", null, (_, _) => SendPicked(all));
+
+        var at = PointToClient(Cursor.Position);
+        if (!ClientRectangle.Contains(at))
+            at = new Point(ClientSize.Width / 3, ClientSize.Height / 3);
+        machinePicker.Show(this, at);
+    }
+
+    private void SendPicked(IReadOnlyList<string> machines)
+    {
+        var paths = pickerPaths.ToArray();
+        pickerPaths.Clear();
+        Enqueue(paths, machines);
+    }
+
+    private void Enqueue(IReadOnlyList<string> paths, IReadOnlyList<string> machines)
+    {
         closeTimer.Stop();
         try
         {
-            var added = engine.Enqueue(paths);
+            var added = engine.Enqueue(paths, machines);
             if (added == 0 && !engine.IsRunning)
                 message = "No files were found.";
             else if (added > 0)
@@ -148,7 +206,6 @@ internal sealed class MainForm : Form
         }
 
         RefreshView();
-        return true;
     }
 
     private void OpenSettings()
@@ -171,7 +228,10 @@ internal sealed class MainForm : Form
         }
     }
 
-    /// <summary>Re-reads the settings file when it changes, for the "Sending to" line.</summary>
+    /// <summary>
+    /// Re-reads the settings file when it changes: for the "Sending to" line, the machine list,
+    /// and to bring the right-click menu in line with the machines.
+    /// </summary>
     private string CurrentTarget()
     {
         var path = AppSettings.DefaultPath;
@@ -182,11 +242,25 @@ internal sealed class MainForm : Form
         if (stamp != settingsStamp)
         {
             settingsStamp = stamp;
-            try { targetText = "Sending to: " + AppSettings.Load(path).TargetDescription; }
-            catch (SettingsException ex) { targetText = "Settings problem: " + ex.Message; }
+            try
+            {
+                currentSettings = AppSettings.Load(path);
+                var machines = currentSettings.AllMachines;
+                targetText = machines.Count == 1
+                    ? "Sending to: " + machines[0].TargetDescription
+                    : $"{machines.Count} machines: " + string.Join(", ", machines.Select(m => m.DisplayName));
+                Installer.UpdateMenu(currentSettings);
+            }
+            catch (SettingsException ex)
+            {
+                currentSettings = null;
+                targetText = "Settings problem: " + ex.Message;
+            }
         }
         return targetText;
     }
+
+    private bool SeveralMachines => currentSettings is { AllMachines.Count: > 1 };
 
     private void TogglePause()
     {
@@ -254,7 +328,7 @@ internal sealed class MainForm : Form
     {
         view.DragActive = false;
         if (e.Data?.GetData(DataFormats.FileDrop) is string[] paths)
-            AcceptPaths(paths, bringToFront: false);
+            AcceptRequest(new SendRequest(paths, Array.Empty<string>()), bringToFront: false);
         view.Invalidate();
     }
 
@@ -316,9 +390,10 @@ internal sealed class MainForm : Form
         view.BarColor = snap.Paused ? UploaderView.Warning : UploaderView.BarNormal;
 
         var what = snap.Group ?? snap.File ?? "...";
-        view.Line1 = snap.Paused ? $"Paused: {what}"
-            : snap.Retrying ? $"Retrying: {what}"
-            : snap.File is null ? "Connecting..." : $"Uploading: {what}";
+        var to = (snap.MachineCount > 1 || SeveralMachines) && snap.Machine is not null ? $" to {snap.Machine}" : string.Empty;
+        view.Line1 = snap.Paused ? $"Paused{to}: {what}"
+            : snap.Retrying ? $"Retrying{to}: {what}"
+            : snap.File is null ? $"Connecting{to}..." : $"Uploading{to}: {what}";
         view.Line2 = snap.File is null ? string.Empty : $"File:  {snap.File}";
 
         view.FooterLeft = "Time remaining: " + (snap.Paused ? "Paused" : FormatEta(snap.RemainingBytes, smoothedSpeed));
@@ -336,7 +411,18 @@ internal sealed class MainForm : Form
         {
             view.Headline = "Transfer complete";
             view.HeadlineColor = UploaderView.Success;
-            view.Line1 = $"Uploaded {r.Uploaded} {files}";
+            if (r.Machines.Count > 1)
+            {
+                // Same files to every machine: "Uploaded 3 files to VMC-1, VMC-2".
+                var each = r.Machines.Select(m => m.Uploaded).Distinct().ToArray();
+                var count = each.Length == 1 ? each[0] : r.Uploaded;
+                view.Line1 = $"Uploaded {count} {(count == 1 ? "file" : "files")} to "
+                    + string.Join(", ", r.Machines.Select(m => m.Name ?? AppSettings.SingleMachineName));
+            }
+            else
+            {
+                view.Line1 = $"Uploaded {r.Uploaded} {files}";
+            }
             view.Line2 = closeTimer.Enabled ? "Closing..." : string.Empty;
             view.Progress = 1;
             view.BarColor = UploaderView.Success;
@@ -368,8 +454,8 @@ internal sealed class MainForm : Form
         {
             var first = r.Failures[0];
             var more = r.Failures.Count > 1 ? $" (+{r.Failures.Count - 1} more)" : string.Empty;
-            view.Headline = "Completed with errors";
-            view.HeadlineColor = UploaderView.Warning;
+            view.Headline = r.Uploaded == 0 ? "Upload failed" : "Completed with errors";
+            view.HeadlineColor = r.Uploaded == 0 ? UploaderView.Error : UploaderView.Warning;
             view.Line1 = $"Uploaded {r.Uploaded} of {r.Total} {files}";
             view.Line2 = $"Failed: {first.DisplayName} - {first.Error}{more}";
             view.Progress = 1;
@@ -384,7 +470,9 @@ internal sealed class MainForm : Form
         view.HeadlineColor = color;
         view.SpeedText = string.Empty;
         view.Line1 = line1;
-        view.Line2 = line2 ?? "Right-click a file or folder > Mitsubishi Uploader";
+        view.Line2 = line2 ?? (SeveralMachines
+            ? "Right-click a file or folder > Mitsubishi Uploader > machine"
+            : "Right-click a file or folder > Mitsubishi Uploader");
         view.Progress = 0;
         view.FooterLeft = "Time remaining: -";
         view.FooterRight = "Items remaining: 0";

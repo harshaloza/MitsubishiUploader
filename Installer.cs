@@ -10,6 +10,7 @@ using Microsoft.Win32;
 /// Add --quiet to skip the questions and messages.
 /// Installs to C:\Mitsubishi Uploader, adds the right-click menu for files and folders,
 /// a Start menu shortcut and an entry in Settings > Apps. The settings file is kept on uninstall.
+/// With several machines in the settings file, the menu has a submenu: one entry per machine, then All machines.
 /// </summary>
 internal static class Installer
 {
@@ -87,14 +88,15 @@ internal static class Installer
                 File.Move(temp, InstalledExe, overwrite: true);
             }
 
+            var settingsPath = Path.Combine(InstallDir, AppSettings.FileName);
+            AppSettings.TryCreate(settingsPath);
+
             foreach (var key in OldMenuKeys)
                 Registry.CurrentUser.DeleteSubKeyTree(key, throwOnMissingSubKey: false);
-            foreach (var key in MenuKeys)
-                WriteMenuKey(key, InstalledExe);
+            WriteMenu(Registry.CurrentUser, InstalledExe, MachinesFrom(settingsPath));
 
             CreateShortcut(ShortcutPath, InstalledExe);
             WriteUninstallEntry(version);
-            AppSettings.TryCreate(Path.Combine(InstallDir, AppSettings.FileName));
             RefreshExplorer();
         }
         catch (Exception ex)
@@ -137,14 +139,84 @@ internal static class Installer
         return 0;
     }
 
-    private static void WriteMenuKey(string keyPath, string exe)
+    /// <summary>
+    /// Brings the right-click menu in line with the machines in the settings file, if this copy is the
+    /// installed one. Called by the window when the settings file changes. Does nothing if the menu is current.
+    /// </summary>
+    public static void UpdateMenu(AppSettings settings)
     {
-        using var key = Registry.CurrentUser.CreateSubKey(keyPath);
-        key.SetValue(string.Empty, AppName);
-        key.SetValue("MUIVerb", AppName);
-        key.SetValue("Icon", exe);
-        using var command = key.CreateSubKey("command");
-        command.SetValue(string.Empty, $"\"{exe}\" \"%1\"");
+        try
+        {
+            if (!SamePath(Environment.ProcessPath, InstalledExe))
+                return;
+            using (var existing = Registry.CurrentUser.OpenSubKey(MenuKeys[0]))
+            {
+                // Not installed, or already up to date.
+                if (existing is null || existing.GetValue(SignatureValue) as string == MenuSignature(settings.AllMachines))
+                    return;
+            }
+            WriteMenu(Registry.CurrentUser, InstalledExe, settings.AllMachines);
+        }
+        catch
+        {
+            // The menu is a convenience: never let it stop the window.
+        }
+    }
+
+    private const string SignatureValue = "MitsubishiUploaderMachines";
+
+    private static IReadOnlyList<MachineSettings> MachinesFrom(string settingsPath)
+    {
+        try { return AppSettings.Load(settingsPath).AllMachines; }
+        catch (SettingsException) { return new AppSettings().AllMachines; }
+    }
+
+    private static string MenuSignature(IReadOnlyList<MachineSettings> machines) =>
+        string.Join("\n", machines.Select(m => $"{m.DisplayName}\t{m.CncIpAddress?.Trim()}"));
+
+    /// <summary>Writes the menu for files and folders under <paramref name="root"/> (HKCU, or a test key).</summary>
+    internal static void WriteMenu(RegistryKey root, string exe, IReadOnlyList<MachineSettings> machines, IEnumerable<string>? keyPaths = null)
+    {
+        foreach (var keyPath in keyPaths ?? MenuKeys)
+        {
+            root.DeleteSubKeyTree(keyPath, throwOnMissingSubKey: false);
+            using var key = root.CreateSubKey(keyPath);
+            key.SetValue("MUIVerb", AppName);
+            key.SetValue("Icon", exe);
+            key.SetValue(SignatureValue, MenuSignature(machines));
+
+            if (machines.Count <= 1)
+            {
+                // One machine: a plain menu entry, as before.
+                key.SetValue(string.Empty, AppName);
+                using var command = key.CreateSubKey("command");
+                command.SetValue(string.Empty, $"\"{exe}\" \"%1\"");
+                continue;
+            }
+
+            // Several machines: Mitsubishi Uploader > one entry per machine, then All machines.
+            // Explorer lists the entries in key-name order, hence the numbers.
+            key.SetValue("SubCommands", string.Empty);
+            for (var i = 0; i < machines.Count; i++)
+            {
+                var machine = machines[i];
+                var label = machine.DisplayName == machine.CncIpAddress?.Trim()
+                    ? machine.DisplayName
+                    : $"{machine.DisplayName}   ({machine.CncIpAddress?.Trim()})";
+                WriteMenuItem(key, $@"shell\m{i + 1:000}", label, $"\"{exe}\" --machine \"{machine.DisplayName}\" \"%1\"", separatorBefore: false);
+            }
+            WriteMenuItem(key, @"shell\zall", "All machines", $"\"{exe}\" --all-machines \"%1\"", separatorBefore: true);
+        }
+    }
+
+    private static void WriteMenuItem(RegistryKey parent, string keyPath, string label, string command, bool separatorBefore)
+    {
+        using var item = parent.CreateSubKey(keyPath);
+        item.SetValue("MUIVerb", label.Replace("&", "&&"));
+        if (separatorBefore)
+            item.SetValue("CommandFlags", 0x20 /* ECF_SEPARATORBEFORE */, RegistryValueKind.DWord);
+        using var commandKey = item.CreateSubKey("command");
+        commandKey.SetValue(string.Empty, command);
     }
 
     private static void WriteUninstallEntry(string version)

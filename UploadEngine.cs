@@ -1,15 +1,25 @@
-/// <summary>One file to upload. <paramref name="Group"/> is the dropped folder's name, or null for a single file.</summary>
-internal sealed record TransferItem(string File, string? RemoteDirectory, string? Group, string DisplayName, long Length)
+/// <summary>
+/// One file to upload. <paramref name="Group"/> is the dropped folder's name, or null for a single file.
+/// <paramref name="Machine"/> is the machine's name from the settings file, or null for the first machine.
+/// </summary>
+internal sealed record TransferItem(string File, string? RemoteDirectory, string? Group, string DisplayName, long Length, string? Machine = null)
 {
     public string FullDisplayName => Group is null ? DisplayName : $"{Group}\\{DisplayName}";
+
+    public string Key => $"{Machine}|{File}";
 }
 
 internal sealed record TransferFailure(string DisplayName, string Error);
+
+/// <summary>How one machine did in a run. <paramref name="Error"/> is set if the machine could not be reached.</summary>
+internal sealed record MachineResult(string? Name, int Total, int Uploaded, string? Error);
 
 internal sealed record BatchResult(int Total, int Uploaded, IReadOnlyList<TransferFailure> Failures, string? FatalError, bool Cancelled)
 {
     public const string ConnectPrefix = "Cannot connect to CNC: ";
     public const string SettingsPrefix = "Settings file problem: ";
+
+    public IReadOnlyList<MachineResult> Machines { get; init; } = Array.Empty<MachineResult>();
 
     public bool Success => FatalError is null && !Cancelled && Failures.Count == 0 && Total > 0;
 }
@@ -17,7 +27,8 @@ internal sealed record BatchResult(int Total, int Uploaded, IReadOnlyList<Transf
 /// <summary>What the window shows; taken a couple of times per second.</summary>
 internal sealed record EngineSnapshot(
     bool Running, bool Paused, bool Retrying, string? Group, string? File,
-    int TotalCount, int DoneCount, long TotalBytes, long DoneBytes, long WireBytes)
+    int TotalCount, int DoneCount, long TotalBytes, long DoneBytes, long WireBytes,
+    string? Machine = null, int MachineCount = 1)
 {
     public int RemainingCount => Math.Max(0, TotalCount - DoneCount);
     public long RemainingBytes => Math.Max(0, TotalBytes - DoneBytes);
@@ -54,36 +65,44 @@ internal sealed class PauseGate
 }
 
 /// <summary>
-/// A queue of files uploaded one after another over a single FTP session.
-/// Files added while an upload is running join the same run.
-/// Each failed file is retried once; the run stops early if the CNC cannot be reached at all.
+/// A queue of files uploaded one after another. Files for the same machine share one FTP session;
+/// machines are uploaded one after the other. Files added while an upload is running join the same run.
+/// Each failed file is retried once. If a machine cannot be reached, its files are skipped and the
+/// other machines still get theirs.
 /// </summary>
 internal sealed class UploadEngine
 {
-    private readonly Func<FtpSettings> settingsProvider;
+    private readonly Func<string?, FtpSettings> settingsProvider;
     private readonly object sync = new();
-    private readonly Queue<TransferItem> pending = new();
-    private readonly HashSet<string> pendingFiles = new(StringComparer.OrdinalIgnoreCase);
-    private readonly List<TransferFailure> failures = new();
+    private readonly List<TransferItem> pending = new();
+    private readonly HashSet<string> pendingKeys = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<(string? Machine, string Name, string Error)> failures = new();
+    private readonly List<MachineCounter> machines = new();
     private CancellationTokenSource? cts;
     private TaskCompletionSource<BatchResult>? runCompletion;
     private TransferItem? current;
+    private string? connectingTo;
     private bool running;
     private bool retrying;
     private int totalCount, doneCount, uploadedCount;
     private long totalBytes, finishedBytes;
     private long currentSent, wireBytes; // updated with Interlocked
 
-    /// <param name="settingsProvider">Called at the start of every run, so settings changes apply to the next upload.</param>
-    public UploadEngine(Func<FtpSettings> settingsProvider) => this.settingsProvider = settingsProvider;
+    /// <param name="settingsProvider">
+    /// Gives the connection settings for a machine name (null = the first machine). Called each time a
+    /// machine's upload starts, so settings changes apply to the next upload.
+    /// </param>
+    public UploadEngine(Func<string?, FtpSettings> settingsProvider) => this.settingsProvider = settingsProvider;
 
-    public UploadEngine(FtpSettings settings) : this(() => settings) { }
+    public UploadEngine(Func<FtpSettings> settingsProvider) : this(_ => settingsProvider()) { }
+
+    public UploadEngine(FtpSettings settings) : this(_ => settings) { }
 
     public PauseGate Pause { get; } = new();
 
     public TimeSpan RetryDelay { get; init; } = TimeSpan.FromSeconds(1);
 
-    /// <summary>Raised when a run ends (all files done, cancelled, or connection lost).</summary>
+    /// <summary>Raised when a run ends (all files done, or cancelled).</summary>
     public event Action<BatchResult>? Finished;
 
     public bool IsRunning { get { lock (sync) return running; } }
@@ -91,13 +110,17 @@ internal sealed class UploadEngine
     /// <summary>Completes when the current run ends; null if nothing has run yet.</summary>
     public Task<BatchResult>? CurrentRun { get { lock (sync) return runCompletion?.Task; } }
 
-    /// <summary>Adds files/folders to the queue, starting a run if none is active. Returns the number of files added.</summary>
-    public int Enqueue(IEnumerable<string> paths)
+    /// <summary>
+    /// Adds files/folders to the queue for each of <paramref name="machineNames"/> (none = the first machine),
+    /// starting a run if none is active. Returns the number of uploads added.
+    /// </summary>
+    public int Enqueue(IEnumerable<string> paths, IReadOnlyList<string?>? machineNames = null)
     {
-        var items = TransferPlanner.Build(paths).ToList();
-        if (items.Count == 0)
+        var files = TransferPlanner.Build(paths).ToList();
+        if (files.Count == 0)
             return 0;
 
+        var targets = machineNames is { Count: > 0 } ? machineNames : new string?[] { null };
         var added = 0;
         var start = false;
         CancellationToken token;
@@ -112,19 +135,26 @@ internal sealed class UploadEngine
                 Interlocked.Exchange(ref currentSent, 0);
                 Interlocked.Exchange(ref wireBytes, 0);
                 failures.Clear();
+                machines.Clear();
                 cts = new CancellationTokenSource();
                 runCompletion = new TaskCompletionSource<BatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
                 Pause.Resume();
             }
 
-            foreach (var item in items)
+            foreach (var machine in targets)
             {
-                if (!pendingFiles.Add(item.File))
-                    continue; // already waiting in the queue
-                pending.Enqueue(item);
-                totalCount++;
-                totalBytes += item.Length;
-                added++;
+                var counter = Counter(machine);
+                foreach (var file in files)
+                {
+                    var item = file with { Machine = machine };
+                    if (!pendingKeys.Add(item.Key))
+                        continue; // already waiting in the queue
+                    pending.Add(item);
+                    counter.Total++;
+                    totalCount++;
+                    totalBytes += item.Length;
+                    added++;
+                }
             }
             token = cts!.Token;
         }
@@ -147,24 +177,51 @@ internal sealed class UploadEngine
             var sent = Interlocked.Read(ref currentSent);
             return new EngineSnapshot(
                 running, Pause.IsPaused, retrying, current?.Group, current?.DisplayName,
-                totalCount, doneCount, totalBytes, finishedBytes + sent, Interlocked.Read(ref wireBytes));
+                totalCount, doneCount, totalBytes, finishedBytes + sent, Interlocked.Read(ref wireBytes),
+                current?.Machine ?? connectingTo, Math.Max(1, machines.Count));
         }
     }
 
     private async Task RunAsync(CancellationToken token)
     {
-        string? fatal = null;
         var cancelled = false;
+        string? machine = null;
+        BatchResult result;
+        TaskCompletionSource<BatchResult>? completion;
+
         while (true)
         {
+            lock (sync)
+            {
+                // Files may arrive while a session is closing: keep going until the queue is empty.
+                if (cancelled || pending.Count == 0)
+                {
+                    pending.Clear();
+                    pendingKeys.Clear();
+                    current = null;
+                    connectingTo = null;
+                    retrying = false;
+                    running = false;
+                    result = BuildResult(cancelled);
+                    completion = runCompletion;
+                    break;
+                }
+
+                // Stay on the same machine while it has files waiting; then move on to the next machine in the queue.
+                if (!pending.Any(item => SameMachine(item.Machine, machine)))
+                    machine = pending[0].Machine;
+                connectingTo = machine;
+            }
+
+            string? error = null;
             try
             {
-                await using var session = new FtpSession(settingsProvider());
-                await ProcessQueueAsync(session, token);
+                await using var session = new FtpSession(settingsProvider(machine));
+                await ProcessQueueAsync(session, machine, token);
             }
             catch (SettingsException ex)
             {
-                fatal = BatchResult.SettingsPrefix + ex.Message;
+                error = BatchResult.SettingsPrefix + ex.Message;
             }
             catch (Exception) when (token.IsCancellationRequested)
             {
@@ -172,47 +229,34 @@ internal sealed class UploadEngine
             }
             catch (FtpConnectionException ex)
             {
-                fatal = BatchResult.ConnectPrefix + ex.Message;
+                error = BatchResult.ConnectPrefix + ex.Message;
             }
             catch (Exception ex)
             {
-                fatal = ex.Message;
+                error = ex.Message;
             }
 
-            BatchResult result;
-            TaskCompletionSource<BatchResult>? completion;
-            lock (sync)
-            {
-                // Files may have arrived while the session was closing: keep going.
-                if (!cancelled && fatal is null && pending.Count > 0)
-                    continue;
-
-                pending.Clear();
-                pendingFiles.Clear();
-                current = null;
-                retrying = false;
-                running = false;
-                result = new BatchResult(totalCount, uploadedCount, failures.ToArray(), fatal, cancelled);
-                completion = runCompletion;
-            }
-
-            completion?.TrySetResult(result);
-            Finished?.Invoke(result);
-            return;
+            if (error is not null)
+                SkipMachine(machine, error);
         }
+
+        completion?.TrySetResult(result);
+        Finished?.Invoke(result);
     }
 
-    private async Task ProcessQueueAsync(FtpSession session, CancellationToken token)
+    private async Task ProcessQueueAsync(FtpSession session, string? machine, CancellationToken token)
     {
         while (true)
         {
             TransferItem item;
             lock (sync)
             {
-                if (!pending.TryDequeue(out var next))
+                var index = pending.FindIndex(next => SameMachine(next.Machine, machine));
+                if (index < 0)
                     return;
-                item = next;
-                pendingFiles.Remove(item.File);
+                item = pending[index];
+                pending.RemoveAt(index);
+                pendingKeys.Remove(item.Key);
                 current = item;
                 retrying = false;
                 Interlocked.Exchange(ref currentSent, 0);
@@ -222,11 +266,15 @@ internal sealed class UploadEngine
             {
                 await Pause.WaitAsync(token);
                 await UploadWithRetryAsync(session, item, token);
-                lock (sync) uploadedCount++;
+                lock (sync)
+                {
+                    uploadedCount++;
+                    Counter(item.Machine).Uploaded++;
+                }
             }
             catch (Exception ex) when (!token.IsCancellationRequested && ex is not FtpConnectionException)
             {
-                lock (sync) failures.Add(new TransferFailure(item.FullDisplayName, ex.Message));
+                lock (sync) failures.Add((item.Machine, item.FullDisplayName, ex.Message));
             }
             finally
             {
@@ -238,6 +286,22 @@ internal sealed class UploadEngine
                     current = null;
                 }
             }
+        }
+    }
+
+    /// <summary>The machine cannot be reached: drop its waiting files and remember why.</summary>
+    private void SkipMachine(string? machine, string error)
+    {
+        lock (sync)
+        {
+            foreach (var item in pending.Where(item => SameMachine(item.Machine, machine)).ToList())
+            {
+                pending.Remove(item);
+                pendingKeys.Remove(item.Key);
+                doneCount++;
+                finishedBytes += item.Length;
+            }
+            Counter(machine).Error ??= error;
         }
     }
 
@@ -261,6 +325,55 @@ internal sealed class UploadEngine
     {
         Interlocked.Add(ref currentSent, count);
         Interlocked.Add(ref wireBytes, count);
+    }
+
+    /// <summary>Call with <see cref="sync"/> held.</summary>
+    private BatchResult BuildResult(bool cancelled)
+    {
+        var several = machines.Count > 1;
+        string Label(string? machine) => machine ?? AppSettings.SingleMachineName;
+
+        var list = new List<TransferFailure>();
+        string? fatal = null;
+        if (!several && machines.Count == 1 && machines[0].Error is string onlyError)
+        {
+            // One machine and it could not be reached: the whole upload stopped.
+            fatal = onlyError;
+        }
+        else
+        {
+            foreach (var counter in machines.Where(c => c.Error is not null))
+                list.Add(new TransferFailure(Label(counter.Name), counter.Error!));
+        }
+
+        list.AddRange(failures.Select(f => new TransferFailure(several ? $"{Label(f.Machine)}: {f.Name}" : f.Name, f.Error)));
+
+        return new BatchResult(totalCount, uploadedCount, list, fatal, cancelled)
+        {
+            Machines = machines.Select(c => new MachineResult(c.Name, c.Total, c.Uploaded, c.Error)).ToArray(),
+        };
+    }
+
+    /// <summary>Call with <see cref="sync"/> held.</summary>
+    private MachineCounter Counter(string? machine)
+    {
+        var counter = machines.FirstOrDefault(c => SameMachine(c.Name, machine));
+        if (counter is null)
+        {
+            counter = new MachineCounter(machine);
+            machines.Add(counter);
+        }
+        return counter;
+    }
+
+    private static bool SameMachine(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    private sealed class MachineCounter(string? name)
+    {
+        public string? Name { get; } = name;
+        public int Total { get; set; }
+        public int Uploaded { get; set; }
+        public string? Error { get; set; }
     }
 }
 

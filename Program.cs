@@ -16,7 +16,7 @@ internal static class Program
         if (Installer.TryRun(args, out var exitCode))
             return exitCode;
 
-        var paths = SingleInstance.NormalizePaths(args);
+        var request = SendRequest.Parse(args);
 
         // Only one window: a second launch (e.g. right-click while uploading) hands its
         // files to the window that is already open and exits.
@@ -24,13 +24,13 @@ internal static class Program
         var isFirst = TryAcquire(mutex, TimeSpan.Zero);
         if (!isFirst)
         {
-            if (SingleInstance.TrySend(paths))
+            if (SingleInstance.TrySend(request))
                 return 0;
             // The open window did not answer (probably closing): wait for it, then take over.
             isFirst = TryAcquire(mutex, TimeSpan.FromSeconds(5));
         }
 
-        using var form = new MainForm(paths);
+        using var form = new MainForm(request);
         using (isFirst ? SingleInstance.StartServer(form.AcceptFromOtherInstanceAsync) : null)
         {
             Application.Run(form);
@@ -48,6 +48,37 @@ internal static class Program
     }
 }
 
+/// <summary>
+/// Files to upload and the machines to send them to, from the command line:
+///   MitsubishiUploader.exe [--machine NAME]... [--all-machines] PATH...
+/// No machine: the only machine, or the window asks if there are several.
+/// </summary>
+internal sealed record SendRequest(IReadOnlyList<string> Paths, IReadOnlyList<string> Machines)
+{
+    /// <summary>In <see cref="Machines"/>: every machine in the settings file.</summary>
+    public const string AllMachines = "*";
+
+    public static SendRequest Parse(IReadOnlyList<string> args)
+    {
+        var paths = new List<string>();
+        var machines = new List<string>();
+        for (var i = 0; i < args.Count; i++)
+        {
+            var arg = args[i];
+            if (arg.Equals("--all-machines", StringComparison.OrdinalIgnoreCase))
+                machines.Add(AllMachines);
+            else if (arg.Equals("--machine", StringComparison.OrdinalIgnoreCase))
+            {
+                if (i + 1 < args.Count && !string.IsNullOrWhiteSpace(args[i + 1]))
+                    machines.Add(args[++i].Trim());
+            }
+            else if (!string.IsNullOrWhiteSpace(arg))
+                paths.Add(arg);
+        }
+        return new SendRequest(SingleInstance.NormalizePaths(paths), machines);
+    }
+}
+
 /// <summary>Passes file paths from a second launch to the running window over a named pipe.</summary>
 internal static class SingleInstance
 {
@@ -55,13 +86,20 @@ internal static class SingleInstance
 
     private static readonly Encoding Utf8 = new UTF8Encoding(false);
 
+    // A line starting with this is a machine name, not a path ('?' cannot appear in a Windows path).
+    private const string MachinePrefix = "?machine=";
+
     public static string[] NormalizePaths(IEnumerable<string> args) =>
         args.Where(a => !string.IsNullOrWhiteSpace(a))
             .Select(a => { try { return Path.GetFullPath(a.Trim()); } catch { return a; } })
             .ToArray();
 
-    /// <summary>Sends paths to the running window. True only if that window accepted them.</summary>
-    public static bool TrySend(IReadOnlyList<string> paths, int connectTimeoutMs = 5000)
+    /// <summary>Sends paths (for the first machine, or the window asks) to the running window.</summary>
+    public static bool TrySend(IReadOnlyList<string> paths, int connectTimeoutMs = 5000) =>
+        TrySend(new SendRequest(paths, Array.Empty<string>()), connectTimeoutMs);
+
+    /// <summary>Sends a request to the running window. True only if that window accepted it.</summary>
+    public static bool TrySend(SendRequest request, int connectTimeoutMs = 5000)
     {
         try
         {
@@ -73,7 +111,9 @@ internal static class SingleInstance
             AllowSetForegroundWindow(-1);
 
             using var writer = new StreamWriter(client, Utf8, 4096, leaveOpen: true) { NewLine = "\n" };
-            foreach (var path in paths)
+            foreach (var machine in request.Machines)
+                writer.WriteLine(MachinePrefix + machine);
+            foreach (var path in request.Paths)
                 writer.WriteLine(path);
             writer.WriteLine(); // empty line = end of list
             writer.Flush();
@@ -89,14 +129,14 @@ internal static class SingleInstance
     }
 
     /// <summary>Listens for other launches until disposed. <paramref name="accept"/> returns false to refuse.</summary>
-    public static IDisposable StartServer(Func<IReadOnlyList<string>, Task<bool>> accept)
+    public static IDisposable StartServer(Func<SendRequest, Task<bool>> accept)
     {
         var cts = new CancellationTokenSource();
         _ = Task.Run(() => ServeAsync(accept, cts.Token));
         return new Stopper(cts);
     }
 
-    private static async Task ServeAsync(Func<IReadOnlyList<string>, Task<bool>> accept, CancellationToken token)
+    private static async Task ServeAsync(Func<SendRequest, Task<bool>> accept, CancellationToken token)
     {
         while (!token.IsCancellationRequested)
         {
@@ -124,7 +164,7 @@ internal static class SingleInstance
         }
     }
 
-    private static async Task HandleClientAsync(NamedPipeServerStream server, Func<IReadOnlyList<string>, Task<bool>> accept, CancellationToken token)
+    private static async Task HandleClientAsync(NamedPipeServerStream server, Func<SendRequest, Task<bool>> accept, CancellationToken token)
     {
         await using (server)
         {
@@ -135,15 +175,19 @@ internal static class SingleInstance
 
                 using var reader = new StreamReader(server, Utf8, false, 4096, leaveOpen: true);
                 var paths = new List<string>();
+                var machines = new List<string>();
                 while (true)
                 {
                     var line = await reader.ReadLineAsync(timeout.Token);
                     if (string.IsNullOrEmpty(line))
                         break;
-                    paths.Add(line);
+                    if (line.StartsWith(MachinePrefix, StringComparison.Ordinal))
+                        machines.Add(line[MachinePrefix.Length..]);
+                    else
+                        paths.Add(line);
                 }
 
-                var accepted = await accept(paths);
+                var accepted = await accept(new SendRequest(paths, machines));
 
                 using var writer = new StreamWriter(server, Utf8, 1024, leaveOpen: true) { NewLine = "\n", AutoFlush = true };
                 await writer.WriteLineAsync(accepted ? "OK" : "NO");

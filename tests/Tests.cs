@@ -292,7 +292,7 @@ internal static class TestHarness
         {
             SingleInstance.PipeName = "MitsubishiUploaderTest." + Guid.NewGuid().ToString("N");
             var received = new ConcurrentBag<string>();
-            using (SingleInstance.StartServer(paths => { foreach (var p in paths) received.Add(p); return Task.FromResult(true); }))
+            using (SingleInstance.StartServer(req => { foreach (var p in req.Paths) received.Add(p); return Task.FromResult(true); }))
             {
                 var sends = Enumerable.Range(0, 12).Select(i => Task.Run(() =>
                     SingleInstance.TrySend(new[] { $@"C:\job\file{i}a.NC", $@"C:\job\file{i}b.NC" }))).ToArray();
@@ -356,6 +356,133 @@ internal static class TestHarness
             engine.Enqueue(new[] { Path.Combine(single, "O5555.NC") });
             r = await engine.CurrentRun!;
             Check(r.FatalError?.StartsWith(BatchResult.SettingsPrefix) == true, $"bad settings stop the upload with: {r.FatalError}");
+        }
+
+        Console.WriteLine("12. Settings file with several machines");
+        {
+            var dir = Path.Combine(Scratch, "settings12");
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, AppSettings.FileName);
+
+            AppSettings.TryCreate(path);
+            var one = AppSettings.Load(path);
+            Check(one.AllMachines.Count == 1 && one.AllMachines[0].DisplayName == "CNC 1", $"new file has one machine: {string.Join(", ", one.AllMachines.Select(m => m.DisplayName))}");
+
+            // What the file tells the user to do: remove the // in front of the example machine.
+            var text = File.ReadAllText(path);
+            var start = text.IndexOf("// ,{", StringComparison.Ordinal);
+            var end = text.IndexOf("// }", start, StringComparison.Ordinal) + 4;
+            var block = text[start..end];
+            File.WriteAllText(path, text.Replace(block, block.Replace("// ", "")));
+            var two = AppSettings.Load(path);
+            Check(two.AllMachines.Select(m => m.DisplayName).SequenceEqual(new[] { "CNC 1", "CNC 2" }), "uncommenting the example adds CNC 2");
+            Check(two.ToFtpSettings("cnc 2").BaseDirectories.SequenceEqual(new[] { "[SUBNET](192,168,200,2)", "MEMORY CARD" }), "machine found by name (any case), its own IP folder");
+            Check(two.ToFtpSettings().BaseDirectories[0] == "[SUBNET](192,168,200,1)", "no name -> first machine");
+
+            File.WriteAllText(path, """{ "CncIpAddress": "10.0.0.7", "DestinationFolder": "MEMORY CARD/P" }""");
+            var legacy = AppSettings.Load(path);
+            Check(legacy.AllMachines.Count == 1 && legacy.AllMachines[0].DisplayName == AppSettings.SingleMachineName
+                  && legacy.ToFtpSettings().BaseDirectories.SequenceEqual(new[] { "[SUBNET](10,0,0,7)", "MEMORY CARD", "P" }), "old one-machine file still works");
+
+            string Error(string json) { File.WriteAllText(path, json); try { AppSettings.Load(path); return "(no error)"; } catch (SettingsException ex) { return ex.Message; } }
+            var e1 = Error("""{ "Machines": [ { "Name": "A", "CncIpAddress": "1.2.3.4" }, { "Name": "a", "CncIpAddress": "1.2.3.5" } ] }""");
+            Check(e1.Contains("Two machines are named"), e1);
+            var e2 = Error("""{ "Machines": [ ] }""");
+            Check(e2.Contains("empty"), e2);
+            var e3 = Error("""{ "Machines": [ { "Name": "A", "CncIpAddress": "1.2.3.4" }, { "Name": "Lathe", "CncIpAddress": "1.2.3" } ] }""");
+            Check(e3.Contains("Machine 2") && e3.Contains("Lathe") && e3.Contains("not a valid IP"), e3);
+            var e4 = Error("""{ "Machines": [ { "Name": "A\"B", "CncIpAddress": "1.2.3.4" } ] }""");
+            Check(e4.Contains("cannot contain"), e4);
+            var e5 = Error("""{ "Machines": [ { "Name": "A", "CncIpAddress": "1.2.3.4" } ] }""");
+            var missing = "(no error)";
+            try { AppSettings.Load(path).ToFtpSettings("Nope"); } catch (SettingsException ex) { missing = ex.Message; }
+            Check(e5 == "(no error)" && missing.Contains("no machine named \"Nope\""), $"unknown machine name: {missing}");
+        }
+
+        Console.WriteLine("13. Same files to several machines");
+        using (var s = new FakeFtp(Path.Combine(Scratch, "srv13")) { ReadDelayMs = 2 })
+        {
+            var baseB = Path.Combine(s.Root, "[SUBNET](192,168,200,2)", "MEMORY CARD");
+            Directory.CreateDirectory(baseB);
+            FtpSettings For(string? machine) => machine == "B"
+                ? Settings(s) with { BaseDirectories = new[] { "[SUBNET](192,168,200,2)", "MEMORY CARD" } }
+                : Settings(s);
+            var e = new UploadEngine(For) { RetryDelay = TimeSpan.FromMilliseconds(200) };
+            var a = MakeLocal("PROGS13", 20000, Tree);
+            var single = MakeLocal("single13", "O7777.NC");
+            var added = e.Enqueue(new[] { a }, new[] { "A", "B" });
+            e.Enqueue(new[] { Path.Combine(single, "O7777.NC") }, new[] { "A", "B" }); // arrives later: interleaves A, B
+            var r = await e.CurrentRun!;
+            Check(added == 12 && r.Success && r.Total == 14 && r.Uploaded == 14, $"7 files x 2 machines all uploaded (added={added}, uploaded={r.Uploaded})");
+            Check(TreeArrived(s, a) && Tree.All(f => SameFile(Path.Combine(a, f), Path.Combine(baseB, "PROGS13", f))), "both machines got the whole folder");
+            Check(SameFile(Path.Combine(single, "O7777.NC"), Path.Combine(baseB, "O7777.NC")), "later file reached machine B too");
+            Check(s.Logins == 2, $"one login per machine, not per batch (logins={s.Logins})");
+            Check(r.Machines.Count == 2 && r.Machines.All(m => m.Total == 7 && m.Uploaded == 7 && m.Error is null), "per-machine result: 7 of 7 each");
+        }
+
+        Console.WriteLine("14. One machine unreachable -> the others still get the files");
+        using (var s = new FakeFtp(Path.Combine(Scratch, "srv14")))
+        using (var dead = new FakeFtp(Path.Combine(Scratch, "srv14dead")) { HangOnWelcome = true })
+        {
+            var e = new UploadEngine(m => m == "DEAD" ? Settings(dead, 1) : Settings(s)) { RetryDelay = TimeSpan.FromMilliseconds(100) };
+            var a = MakeLocal("PROGS14", Tree);
+            var sw = Stopwatch.StartNew();
+            e.Enqueue(new[] { a }, new[] { "DEAD", "OK" });
+            var r = await e.CurrentRun!;
+            Check(TreeArrived(s, a) && r.Uploaded == 6, $"working machine got all 6 files (uploaded={r.Uploaded})");
+            Check(r.FatalError is null && r.Failures.Count == 1 && r.Failures[0].DisplayName == "DEAD"
+                  && r.Failures[0].Error.StartsWith(BatchResult.ConnectPrefix), $"one failure for the machine: {r.Failures.FirstOrDefault()}");
+            Check(sw.Elapsed.TotalSeconds < 8, $"did not wait for every file of the dead machine ({sw.Elapsed.TotalSeconds:0.0}s)");
+            var after = e.GetSnapshot();
+            Check(!after.Running && after.DoneCount == 12 && after.Fraction == 1, $"progress reaches 100% ({after.DoneCount}/12)");
+        }
+
+        Console.WriteLine("15. Command line and hand-off carry the machine choice");
+        {
+            var req = SendRequest.Parse(new[] { "--machine", "VMC 1", @"C:\a.NC", "--all-machines", @"C:\b.NC" });
+            Check(req.Machines.SequenceEqual(new[] { "VMC 1", SendRequest.AllMachines }) && req.Paths.SequenceEqual(new[] { @"C:\a.NC", @"C:\b.NC" }), "parsed: " + string.Join(" | ", req.Machines.Concat(req.Paths)));
+            var plain = SendRequest.Parse(new[] { @"C:\a.NC" });
+            Check(plain.Machines.Count == 0 && plain.Paths.Count == 1, "plain path -> no machine chosen");
+
+            SingleInstance.PipeName = "MitsubishiUploaderTest." + Guid.NewGuid().ToString("N");
+            SendRequest? got = null;
+            using (SingleInstance.StartServer(r => { got = r; return Task.FromResult(true); }))
+                Check(SingleInstance.TrySend(new SendRequest(new[] { @"C:\job\x.NC" }, new[] { "Lathe", "*" })), "sent");
+            Check(got is not null && got.Machines.SequenceEqual(new[] { "Lathe", "*" }) && got.Paths.SequenceEqual(new[] { @"C:\job\x.NC" }), "window received the machines and the path");
+        }
+
+        Console.WriteLine("16. Right-click menu");
+        {
+            const string testRoot = @"Software\MitsubishiUploaderTest";
+            var keyPath = testRoot + @"\shell\Mitsubishi Uploader";
+            var hkcu = Microsoft.Win32.Registry.CurrentUser; // shared key: do not dispose
+            MachineSettings M(string name, string ip) => new() { Name = name, CncIpAddress = ip, DestinationFolder = "MEMORY CARD" };
+            try
+            {
+                Installer.WriteMenu(hkcu, @"C:\App\MitsubishiUploader.exe", new[] { M("CNC", "1.2.3.4") }, new[] { keyPath });
+                using (var k = hkcu.OpenSubKey(keyPath)!)
+                using (var c = hkcu.OpenSubKey(keyPath + @"\command")!)
+                    Check(k.GetValue("SubCommands") is null && (string)c.GetValue("")! == "\"C:\\App\\MitsubishiUploader.exe\" \"%1\"", "one machine: plain entry, as before");
+
+                Installer.WriteMenu(hkcu, @"C:\App\MitsubishiUploader.exe", new[] { M("VMC-1", "1.2.3.4"), M("Lathe & Mill", "1.2.3.5") }, new[] { keyPath });
+                using (var k = hkcu.OpenSubKey(keyPath)!)
+                {
+                    var items = k.OpenSubKey("shell")!.GetSubKeyNames().OrderBy(x => x, StringComparer.Ordinal).ToArray();
+                    string Cmd(string item) => (string)k.OpenSubKey($@"shell\{item}\command")!.GetValue("")!;
+                    string Label(string item) => (string)k.OpenSubKey($@"shell\{item}")!.GetValue("MUIVerb")!;
+                    Check(k.GetValue("SubCommands") as string == "" && k.OpenSubKey("command") is null, "several machines: submenu, old single command gone");
+                    Check(items.SequenceEqual(new[] { "m001", "m002", "zall" }), "entries in order: " + string.Join(", ", items));
+                    Check(Label("m001") == "VMC-1   (1.2.3.4)" && Label("m002") == "Lathe && Mill   (1.2.3.5)" && Label("zall") == "All machines", $"labels: {Label("m001")} / {Label("m002")}");
+                    Check(Cmd("m002") == "\"C:\\App\\MitsubishiUploader.exe\" --machine \"Lathe & Mill\" \"%1\"" && Cmd("zall").Contains("--all-machines"), Cmd("m002"));
+                    Check(SendRequest.Parse(new[] { "--machine", "Lathe & Mill", @"C:\a.NC" }).Machines[0] == "Lathe & Mill", "menu command parses back to the machine");
+                    Check((int)k.OpenSubKey(@"shell\zall")!.GetValue("CommandFlags")! == 0x20, "line above All machines");
+                }
+            }
+            finally
+            {
+                hkcu.DeleteSubKeyTree(testRoot, throwOnMissingSubKey: false);
+            }
         }
 
         Console.WriteLine("10. Text formatting");
